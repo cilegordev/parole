@@ -1682,15 +1682,12 @@ GSimpleAction *parole_player_get_action(ParolePlayerAction action) {
 }
 
 void parole_player_seekf_cb(GtkWidget *widget, ParolePlayer *player, gdouble seek) {
-    seek = parole_gst_get_stream_position(PAROLE_GST(player->priv->gst) ) + seek;
-    parole_gst_seek(PAROLE_GST(player->priv->gst), seek);
+    seek = parole_gst_seek_relative(PAROLE_GST(player->priv->gst), seek);
     parole_player_change_range_value(player, seek);
 }
 
 void parole_player_seekb_cb(GtkWidget *widget, ParolePlayer *player, gdouble seek) {
-    seek = parole_gst_get_stream_position(PAROLE_GST(player->priv->gst) ) - seek;
-    if ( seek < 0 ) { seek = 0; }
-    parole_gst_seek(PAROLE_GST(player->priv->gst), seek);
+    seek = parole_gst_seek_relative(PAROLE_GST(player->priv->gst), -seek);
     parole_player_change_range_value(player, seek);
 }
 

@@ -126,6 +126,12 @@ struct ParoleGstPrivate {
     gboolean            vis_loaded;
     gboolean            buffering;
     gboolean            seeking;
+    gint64              seek_target_ms;     /* target of the last seek request */
+    gint64              seek_time_us;       /* monotonic time of the last seek request */
+    gint64              last_position_ms;   /* last successfully queried position */
+    gboolean            seek_pending;       /* a seek is queued until the running one is done */
+    gint64              pending_ms;
+    GstSeekFlags        pending_flags;
     gboolean            update_color_balance;
 
     gdouble             volume;
@@ -232,7 +238,23 @@ parole_gst_realize(GtkWidget *widget) {
     attr.y = allocation->y;
     attr.width = allocation->width;
     attr.height = allocation->height;
-    attr.visual = gtk_widget_get_visual(widget);
+    /*
+     * With GTK_CSD=1 and a compositing window manager, the toplevel (and
+     * therefore every widget inheriting its visual) uses a 32-bit ARGB
+     * visual. Xv/X11 video sinks cannot draw into a depth-32 window
+     * (XvPutImage fails with BadMatch), which results in no video at all.
+     * The video window is always opaque, so give it the screen's default
+     * (system) visual instead. GDK takes care of the colormap/border pixel
+     * needed for a child window whose depth differs from its parent.
+     */
+    {
+        GdkScreen *screen = gtk_widget_get_screen(widget);
+        GdkVisual *visual = screen ? gdk_screen_get_system_visual(screen) : NULL;
+
+        if (visual != NULL)
+            gtk_widget_set_visual(widget, visual);
+        attr.visual = visual != NULL ? visual : gtk_widget_get_visual(widget);
+    }
     attr.wclass = GDK_INPUT_OUTPUT;
     attr.window_type = GDK_WINDOW_CHILD;
     attr.event_mask = gtk_widget_get_events(widget) |
@@ -476,6 +498,8 @@ parole_gst_query_capabilities(ParoleGst *gst) {
     gst_query_unref(query);
 }
 
+static void parole_gst_do_seek(ParoleGst *gst, gint64 target_ms, GstSeekFlags flags);
+
 static gboolean
 parole_gst_tick_timeout(gpointer data) {
     ParoleGst *gst;
@@ -503,6 +527,10 @@ parole_gst_tick_timeout(gpointer data) {
         }
 
         value = pos / GST_SECOND;
+
+        /* Remember the last good position for relative (keyboard) seeks */
+        if (pos >= 0 && !gst->priv->seeking)
+            gst->priv->last_position_ms = pos / GST_MSECOND;
 
         if (G_LIKELY(value > 0)) {
             g_signal_emit(G_OBJECT(gst), signals[MEDIA_PROGRESSED], 0, gst->priv->stream, value);
@@ -825,6 +853,7 @@ parole_gst_evaluate_state (ParoleGst *gst, GstState old, GstState new, GstState 
         {
             gst->priv->buffering = FALSE;
             gst->priv->seeking = FALSE;
+            gst->priv->seek_pending = FALSE;
             gst->priv->media_state = PAROLE_STATE_STOPPED;
             g_signal_emit(G_OBJECT(gst), signals[MEDIA_STATE], 0,
                             gst->priv->stream, PAROLE_STATE_STOPPED);
@@ -844,6 +873,7 @@ parole_gst_evaluate_state (ParoleGst *gst, GstState old, GstState new, GstState 
         {
             gst->priv->buffering = FALSE;
             gst->priv->seeking = FALSE;
+            gst->priv->seek_pending = FALSE;
             gst->priv->media_state = PAROLE_STATE_STOPPED;
             g_signal_emit(G_OBJECT(gst), signals[MEDIA_STATE], 0,
                             gst->priv->stream, PAROLE_STATE_STOPPED);
@@ -1499,7 +1529,13 @@ parole_gst_bus_event(GstBus *bus, GstMessage *msg, gpointer data) {
     case GST_MESSAGE_ASYNC_DONE:
         if (gst->priv->seeking) {
             gst->priv->seeking = FALSE;
-            g_signal_emit(G_OBJECT(gst), signals[MEDIA_SEEKED], 0);
+            if (gst->priv->seek_pending) {
+                /* Run the latest queued seek now that the previous one is done */
+                gst->priv->seek_pending = FALSE;
+                parole_gst_do_seek(gst, gst->priv->pending_ms, gst->priv->pending_flags);
+            } else {
+                g_signal_emit(G_OBJECT(gst), signals[MEDIA_SEEKED], 0);
+            }
         }
         break;
     case GST_MESSAGE_WARNING:
@@ -2205,6 +2241,10 @@ parole_gst_init(ParoleGst *gst) {
     gst->priv->update_vis = FALSE;
     gst->priv->buffering = FALSE;
     gst->priv->seeking = FALSE;
+    gst->priv->seek_target_ms = 0;
+    gst->priv->seek_time_us = 0;
+    gst->priv->last_position_ms = -1;
+    gst->priv->seek_pending = FALSE;
     gst->priv->update_color_balance = TRUE;
     gst->priv->state_change_id = 0;
     gst->priv->device = NULL;
@@ -2428,16 +2468,88 @@ void parole_gst_shutdown(ParoleGst *gst) {
         g_object_unref(gst->priv->playbin);
 }
 
-void parole_gst_seek(ParoleGst *gst, gdouble seek) {
-    TRACE("Seeking");
+static void
+parole_gst_do_seek(ParoleGst *gst, gint64 target_ms, GstSeekFlags flags) {
+    if (target_ms < 0)
+        target_ms = 0;
+
+    /*
+     * Do not fire a new flushing seek while the previous one is still being
+     * processed: a burst of them (key repeat) can wedge the pipeline so
+     * that nothing plays any more. Remember only the latest request and run
+     * it when the current seek completes (with a 1 second safety timeout).
+     */
+    if (gst->priv->seeking &&
+        (g_get_monotonic_time() - gst->priv->seek_time_us) < 1000 * 1000) {
+        gst->priv->seek_pending = TRUE;
+        gst->priv->pending_ms = target_ms;
+        gst->priv->pending_flags = flags;
+        gst->priv->seek_target_ms = target_ms;
+        gst->priv->last_position_ms = target_ms;
+        return;
+    }
+    gst->priv->seek_pending = FALSE;
+
     g_warn_if_fail(gst_element_seek(gst->priv->playbin,
                         1.0,
                         GST_FORMAT_TIME,
-                        GST_SEEK_FLAG_KEY_UNIT | GST_SEEK_FLAG_FLUSH,
-                        GST_SEEK_TYPE_SET, (int) seek * GST_SECOND,
+                        GST_SEEK_FLAG_FLUSH | flags,
+                        GST_SEEK_TYPE_SET, target_ms * GST_MSECOND,
                         GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE));
 
+    gst->priv->seek_target_ms = target_ms;
+    gst->priv->seek_time_us = g_get_monotonic_time();
+    gst->priv->last_position_ms = target_ms;
     gst->priv->seeking = TRUE;
+}
+
+/*
+ * Best known current position in milliseconds.
+ *
+ * While a seek is still in flight (or only just finished), querying the
+ * pipeline returns the OLD position, or fails completely (which used to be
+ * turned into 0). Relative seeks must be based on the seek target instead,
+ * otherwise repeated key presses stay at the same place or restart at 0.
+ */
+static gint64
+parole_gst_get_position_ms(ParoleGst *gst) {
+    GstFormat format = GST_FORMAT_TIME;
+    gint64 pos = -1;
+
+    if (gst->priv->seeking ||
+        (g_get_monotonic_time() - gst->priv->seek_time_us) < 500 * 1000)
+        return gst->priv->seek_target_ms;
+
+    if (gst_element_query_position(gst->priv->playbin, format, &pos) && pos >= 0) {
+        gst->priv->last_position_ms = pos / GST_MSECOND;
+        return gst->priv->last_position_ms;
+    }
+
+    return gst->priv->last_position_ms >= 0 ? gst->priv->last_position_ms : 0;
+}
+
+void parole_gst_seek(ParoleGst *gst, gdouble seek) {
+    TRACE("Seeking");
+    parole_gst_do_seek(gst, (gint64) (seek * 1000.0), GST_SEEK_FLAG_KEY_UNIT);
+}
+
+/* Seek relative to the current position (in seconds). Returns the new
+ * position in seconds. */
+gdouble parole_gst_seek_relative(ParoleGst *gst, gdouble delta) {
+    gint64 target = parole_gst_get_position_ms(gst) + (gint64) (delta * 1000.0);
+    gint64 duration = parole_gst_get_stream_duration(gst);
+
+    if (target < 0)
+        target = 0;
+    if (duration > 0 && target > duration * 1000)
+        target = duration * 1000;
+
+    /* Snap forward to the next keyframe when going forward and back to the
+     * previous one when going backward: cheap, and never stuck in place. */
+    parole_gst_do_seek(gst, target, GST_SEEK_FLAG_KEY_UNIT |
+                       (delta >= 0 ? GST_SEEK_FLAG_SNAP_AFTER : GST_SEEK_FLAG_SNAP_BEFORE));
+
+    return target / 1000.0;
 }
 
 void parole_gst_set_volume(ParoleGst *gst, gdouble volume) {
@@ -2529,12 +2641,7 @@ gint64  parole_gst_get_stream_duration(ParoleGst *gst) {
 }
 
 gint64 parole_gst_get_stream_position(ParoleGst *gst) {
-    GstFormat format = GST_FORMAT_TIME;
-    gint64 pos;
-
-    gst_element_query_position(gst->priv->playbin, format, &pos);
-
-    return  pos / GST_SECOND;
+    return parole_gst_get_position_ms(gst) / 1000;
 }
 
 gboolean parole_gst_get_is_xvimage_sink(ParoleGst *gst) {

@@ -152,6 +152,8 @@ parole_gst_get_current_stream_type          (ParoleGst *gst);
 
 gint64      parole_gst_get_stream_duration  (ParoleGst *gst);
 gint64      parole_gst_get_stream_position  (ParoleGst *gst);
+gdouble     parole_gst_seek_relative        (ParoleGst *gst,
+                                             gdouble delta);
 
 gboolean    parole_gst_get_is_xvimage_sink  (ParoleGst *gst);
 
